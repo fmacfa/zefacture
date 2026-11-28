@@ -97,6 +97,24 @@ def snapshot(party, seller=False):
     return json_text(result)
 
 
+def parse_eur_rate(value):
+    if value is None or value == "":
+        return None
+    rate = decimal(value, quantum=Decimal("0.00000001"))
+    if rate <= 0:
+        raise BusinessError("Le taux de change en euros doit être strictement positif.")
+    return rate
+
+
+@transaction.atomic
+def set_draft_eur_rate(document, value):
+    document = Document.objects.select_for_update().get(pk=document.pk)
+    if document.status != "draft" or not document.french_sale_invoice or document.currency_code == "EUR":
+        raise BusinessError("Le taux se modifie sur une facture de vente en devises encore au brouillon.", 409)
+    document.eur_exchange_rate = parse_eur_rate(value)
+    document.save(update_fields=["eur_exchange_rate"])
+
+
 def prepare_facturx_draft(document, company):
     """Complete previously saved drafts without modifying issued originals."""
     if document.status != "draft" or document.direction != "outgoing":
@@ -115,6 +133,15 @@ def prepare_facturx_draft(document, company):
     if updates:
         document.seller_snapshot = json_text(seller | updates)
         changed.append("seller_snapshot")
+    buyer = document.buyer
+    if document.customer_uid and not buyer.get("electronic_address"):
+        customer = Customer.objects.filter(company_uid=document.company_uid, customer_uid=document.customer_uid).first()
+        if customer and customer.electronic_address and customer.electronic_address_scheme:
+            document.buyer_snapshot = json_text(buyer | {
+                "electronic_address": customer.electronic_address,
+                "electronic_address_scheme": customer.electronic_address_scheme,
+            })
+            changed.append("buyer_snapshot")
     if changed:
         document.save(update_fields=changed)
     return bool(changed)
@@ -353,6 +380,7 @@ def save_document(
     )
     if document.due_date < document.issue_date:
         raise BusinessError("L'échéance précède l'émission.")
+    old_currency = document.currency_code
     document.currency_code = str(
         data.get("currency_code") or brand.default_currency
     ).upper()
@@ -369,6 +397,12 @@ def save_document(
         "PLN",
     }:
         raise BusinessError("Devise non prise en charge.")
+    if document.currency_code == "EUR" or direction != "outgoing":
+        document.eur_exchange_rate = None
+    elif "eur_exchange_rate" in data:
+        document.eur_exchange_rate = parse_eur_rate(data["eur_exchange_rate"])
+    elif document.currency_code != old_currency:
+        document.eur_exchange_rate = None
     for key in (
         "reference",
         "subject",
@@ -400,6 +434,8 @@ def save_document(
                 "Sélectionnez la facture émise à corriger pour ce client et cette devise."
             )
         document.source_invoice_uid = source.document_uid
+        if document.eur_exchange_rate is None:
+            document.eur_exchange_rate = source.eur_exchange_rate
     document.total_excluding_tax, document.total_vat, document.total_including_tax = (
         computed["net"],
         computed["vat"],
@@ -489,7 +525,7 @@ def bill_quote(company, user, quote, percent=None):
         raise BusinessError("Solde trop faible ou montants historiques incohérents.")
     data = {
         key: getattr(quote, key)
-        for key in "customer_uid currency_code subject buyer_reference payment_terms payment_method_code notes delivery_date delivery_address operation_category purchase_order".split()
+        for key in "customer_uid currency_code eur_exchange_rate subject buyer_reference payment_terms payment_method_code notes delivery_date delivery_address operation_category purchase_order".split()
     }
     data.update(
         lines=lines,
@@ -593,7 +629,7 @@ def change_status(document, action):
 
 
 def payload(document):
-    keys = "document_uid type direction status number customer_uid issue_date due_date currency_code reference subject buyer_reference payment_terms payment_method_code notes source_quote_uid source_invoice_uid progress_percent total_excluding_tax total_vat total_including_tax rounding_amount amount_due accepted_at created_at".split()
+    keys = "document_uid type direction status number customer_uid issue_date due_date currency_code eur_exchange_rate reference subject buyer_reference payment_terms payment_method_code notes source_quote_uid source_invoice_uid progress_percent total_excluding_tax total_vat total_including_tax rounding_amount amount_due accepted_at created_at".split()
     result = {key: getattr(document, key) for key in keys}
     result.update(
         global_discount_type=document.global_discount_type, global_discount_value=document.global_discount_value,

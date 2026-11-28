@@ -43,6 +43,7 @@
         <label>Date d'émission<input type="date" name="issue_date" required value="{{ document.issue_date|default:today }}"></label>
         <label>Échéance / validité<input type="date" name="due_date" required value="{{ document.due_date|default:due_date }}"></label>
         <label>Devise<input name="currency_code" value="{{ document.currency_code|default:default_currency }}" required maxlength="3"></label>
+        {% if not incoming %}<label data-eur-rate>Valeur d’une unité de la devise en euros<input type="number" min="0.00000001" step="0.00000001" name="eur_exchange_rate" value="{{ document.eur_exchange_rate|default_if_none:''|unlocalize }}"><small>Utilisée pour convertir la TVA à la date de la facture.</small></label>{% endif %}
         <label>Mode de paiement
           <select name="payment_method_code">
             <option value="30"{% if document.payment_method_code == '30' %} selected{% endif %}>Virement</option>

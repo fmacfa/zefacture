@@ -24,6 +24,12 @@
   const breakdown = document.getElementById('tax-breakdown');
   const status = document.getElementById('save-status');
   const currency = () => form.elements.currency_code.value;
+  const rate = form.querySelector('[data-eur-rate]');
+  if (rate) {
+    const showRate = () => { rate.hidden = currency().trim().toUpperCase() === 'EUR'; };
+    form.elements.currency_code.addEventListener('input', showRate);
+    showRate();
+  }
   const money = amount => window.ZeNumbers.amount(amount);
   const units = [['C62','Unité'],['HUR','Heure'],['DAY','Jour'],['MON','Mois'],['ANN','Année'],['KGM','Kilogramme'],
     ['LTR','Litre'],['MTR','Mètre'],['MTK','m²'],['MTQ','m³'],['KWH','kWh'],['MIN','Minute'],['LS','Forfait'],['EA','Pièce']];

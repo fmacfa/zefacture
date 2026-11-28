@@ -6,7 +6,7 @@ from pypdf import PdfReader
 
 from core.common import BusinessError, json_text
 from core.services import files
-from core.services.documents import issue_invoice
+from core.services.documents import bill_quote, change_status, issue_invoice
 from tests.test_application import ApplicationCase
 
 
@@ -59,10 +59,57 @@ class FrenchFacturXTests(ApplicationCase):
         self.assertEqual(invoice.seller["late_payment_terms"], self.company.late_payment_terms)
         self.assertEqual(issue_invoice(invoice).number, "FA-2026-0001")
 
-    def test_b2c_excludes_professional_notes_and_french_rate_is_never_rounded(self):
+    def embedded(self, invoice):
+        pdf = PdfReader(BytesIO(files.read_verified(files.generate_document(invoice))))
+        return etree.fromstring(pdf.attachments["factur-x.xml"][0])
+
+    def test_b2c_declares_its_processing_rule_and_does_not_charge_professional_penalties(self):
+        self.customer.type = "individual"
+        self.customer.save()
         invoice = self.document()
-        invoice.buyer_snapshot = json_text(invoice.buyer | {"type": "individual"})
-        self.assertEqual(invoice.payment_notes, [])
+        root = self.embedded(invoice)
+        notes = {note[1].text: note[0].text for note in root.xpath("//*[local-name()='IncludedNote'][*[local-name()='SubjectCode']]")}
+        self.assertEqual(notes["BAR"], "B2C")
+        for code in ("PMT", "PMD"):
+            self.assertIn("ne s’appli", notes[code])
+        self.assertEqual(notes["AAB"], self.company.early_payment_terms)
+
+    def test_french_rate_is_never_rounded(self):
         invoice = self.document(lines=[{"description": "Article", "unit_price": 20, "vat_rate": "5.555"}])
         with self.assertRaisesMessage(BusinessError, "deux décimales"):
             files.generate_document(invoice)
+
+    def test_french_franchise_uses_the_siren_as_tax_identifier(self):
+        self.company.vat_number = ""
+        self.company.vat_regime = "Franchise en base"
+        self.company.save()
+        invoice = self.document(lines=[{"description": "Service", "unit_price": 80, "vat_rate": 0, "vat_category_code": "E"}])
+        root = self.embedded(invoice)
+        self.assertEqual(root.xpath("//ram:SellerTradeParty/ram:SpecifiedTaxRegistration/ram:ID[@schemeID='FC']/text()", namespaces=root.nsmap), [self.company.siren])
+        self.assertEqual(root.xpath("//ram:ExemptionReasonCode/text()", namespaces=root.nsmap), ["VATEX-FR-FRANCHISE"])
+
+    def test_out_of_scope_foreign_invoice_preserves_the_party_records(self):
+        self.customer.country_code = "US"
+        self.customer.save()
+        invoice = self.document(currency_code="USD", lines=[{"description": "Service", "unit_price": 250, "vat_rate": 0, "vat_category_code": "O"}])
+        root = self.embedded(invoice)
+        self.assertEqual(root.xpath("//ram:TaxCurrencyCode/text()", namespaces=root.nsmap), ["EUR"])
+        self.assertFalse(root.xpath("//ram:SpecifiedTaxRegistration/ram:ID[@schemeID='VA']", namespaces=root.nsmap))
+        self.assertEqual(invoice.seller["vat_number"], self.company.vat_number)
+        self.assertEqual(Decimal(root.xpath("//ram:TaxTotalAmount[@currencyID='EUR']/text()", namespaces=root.nsmap)[0]), 0)
+        self.assertEqual(len(invoice.payment_notes), 3)
+
+    def test_foreign_taxed_quote_and_its_invoice_keep_amounts_in_both_currencies(self):
+        quote = self.document("quote", currency_code="CHF", eur_exchange_rate="1.08")
+        change_status(quote, "accept")
+        invoice = bill_quote(self.company, self.user, quote)
+        root = self.embedded(invoice)
+        self.assertEqual(Decimal(root.xpath("//ram:TaxTotalAmount[@currencyID='CHF']/text()", namespaces=root.nsmap)[0]), 20)
+        self.assertEqual(Decimal(root.xpath("//ram:TaxTotalAmount[@currencyID='EUR']/text()", namespaces=root.nsmap)[0]), Decimal("21.60"))
+        self.assertEqual(self.client.post(invoice.url + "/taux-euro", {"eur_exchange_rate": "1.10"}).status_code, 302)
+        invoice.refresh_from_db()
+        self.assertEqual(invoice.accounting_vat_eur, 22)
+        self.assertEqual(self.client.post(invoice.url + "/taux-euro", {"eur_exchange_rate": "-1"}).status_code, 422)
+        standalone = self.document(currency_code="CHF")
+        with self.assertRaisesMessage(BusinessError, "taux de change"):
+            files.generate_document(standalone)
