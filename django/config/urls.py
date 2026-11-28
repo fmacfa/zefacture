@@ -205,7 +205,7 @@ urlpatterns = [
         {"action": "edit"},
     ),
     re_path(
-        r"^app/(?P<section>devis|factures|avoirs|reception)/(?P<document_uid>[a-f0-9]{32})(?:/(?P<action>telecharger|generer-factur-x|envoyer|payer|encaisser|annuler-encaissement|remise-client|relancer|accepter|refuser|litige|annuler|facturer|facture-avancement))?$",
+        r"^app/(?P<section>devis|factures|avoirs|reception)/(?P<document_uid>[a-f0-9]{32})(?:/(?P<action>telecharger|generer-factur-x|taux-euro|envoyer|payer|encaisser|annuler-encaissement|remise-client|relancer|accepter|refuser|litige|annuler|facturer|facture-avancement))?$",
         documents.documents,
     ),
     re_path(

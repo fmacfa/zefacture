@@ -45,6 +45,9 @@ from tests.pdp_provider import (
 class SuperpdpTests(ApplicationCase):
     def setUp(self):
         super().setUp()
+        self.customer.electronic_address = "123456789"
+        self.customer.electronic_address_scheme = "0225"
+        self.customer.save(update_fields=["electronic_address", "electronic_address_scheme"])
         self.provider = Provider()
         self.addCleanup(self.provider.close)
         self.environment = patch.dict(
@@ -438,6 +441,51 @@ class SuperpdpTests(ApplicationCase):
             ),
             1,
         )
+
+    def test_rejected_local_original_does_not_block_following_invoices_or_events(self):
+        document = self.document()
+        self.provider.posted_invoice = from_document(document)
+        self.provider.posted_invoice["en_invoice"] = None
+        operation = pdp_sync.queue_invoice(document, self.original(document))
+        self.assertEqual(pdp_sync.flush_outbox(), 1)
+        operation.refresh_from_db()
+        remote = int(operation.remote_id)
+        self.provider.add(invoice(remote + 1, number="SUIVANTE"))
+        rejected = event(remote, FIRST_EVENT_ID, code="api:invalid")
+        self.provider.events[rejected["id"]] = rejected
+        self.assertTrue(self.sync())
+        link = PdpInvoice.objects.get(remote_id=str(remote))
+        self.assertEqual((link.document_uid, link.imported, link.latest_status), (document.document_uid, False, "api:invalid"))
+        self.assertEqual(PdpInvoice.objects.count(), 2)
+        self.assertTrue(self.sync())
+        self.assertEqual(PdpInvoice.objects.count(), 2)
+
+    def test_unstructured_invoice_cannot_be_linked_to_a_different_original(self):
+        document = self.document()
+        self.provider.posted_invoice = from_document(document)
+        self.provider.posted_invoice["en_invoice"] = None
+        operation = pdp_sync.queue_invoice(document, self.original(document))
+        self.assertEqual(pdp_sync.flush_outbox(), 1)
+        operation.refresh_from_db()
+        self.provider.originals[int(operation.remote_id)] = (pdf_bytes() + b"changed", "application/pdf")
+        with self.assertRaisesMessage(BusinessError, "diffère"):
+            self.sync()
+        self.assertFalse(PdpInvoice.objects.exists())
+        self.assertEqual(PdpSyncState.objects.get().invoice_cursor, 0)
+
+    def test_deposit_can_recover_a_missing_electronic_address_from_the_customer_record(self):
+        self.customer.electronic_address = ""
+        self.customer.electronic_address_scheme = ""
+        self.customer.save()
+        document = self.document()
+        with self.assertRaisesMessage(BusinessError, "fiche du client"):
+            pdp_sync.queue_invoice(document)
+        self.customer.electronic_address = "facturation@example.test"
+        self.customer.electronic_address_scheme = "EM"
+        self.customer.save()
+        self.assertEqual(pdp_sync.queue_invoice(document).status, "queued")
+        document.refresh_from_db()
+        self.assertEqual(document.buyer["electronic_address"], "facturation@example.test")
 
     def test_failed_or_interrupted_post_is_not_automatically_retried(self):
         document = self.document()

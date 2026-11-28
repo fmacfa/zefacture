@@ -221,6 +221,21 @@ def xml_data(document, computed):
         "BG-23": [],
         "BG-25": [],
     }
+    if document.french_sale_invoice and document.currency_code != "EUR":
+        if document.accounting_vat_eur is None:
+            raise BusinessError("Renseignez le taux de change en euros à la date de la facture pour convertir la TVA.")
+        data["BT-6"] = "EUR"
+        data["BT-111"] = str(document.accounting_vat_eur)
+    categories = {tax["category"] for tax in computed["taxes"]}
+    if "O" in categories:
+        if categories != {"O"}:
+            raise BusinessError("Les lignes hors champ de la TVA doivent figurer sur une facture distincte.")
+        # BR-O-02 excludes VAT identifiers on a wholly out-of-scope invoice.
+        for group in ("BG-4", "BG-7"):
+            data[group].pop("vat_identifier", None)
+    franchise = document.franchise_vat_mention if document.french_sale_invoice else ""
+    if franchise and "E" in categories and not document.seller.get("vat_number"):
+        data["BG-4"]["tax_identifier"] = document.seller.get("siren") or ""
     if document.delivery_date:
         data["BT-72"] = str(document.delivery_date)
     if document.purchase_order:
@@ -255,6 +270,8 @@ def xml_data(document, computed):
         notes.append("Option pour le paiement de la taxe d’après les débits")
     invoice_notes = [{"BT-22": str(n)} for n in notes if n]
     invoice_notes.extend({"BT-21": code, "BT-22": note} for code, note in document.payment_notes)
+    if document.french_sale_invoice and document.buyer.get("type") == "individual":
+        invoice_notes.append({"BT-21": "BAR", "BT-22": "B2C"})
     if invoice_notes:
         data["BG-1"] = invoice_notes
     if document.source_invoice_uid:
@@ -272,7 +289,7 @@ def xml_data(document, computed):
     if computed["allowance"]:
         data["BT-107"] = str(computed["allowance"])
         data["BG-20"] = []
-    french_invoice = document.french_b2b_invoice
+    french_invoice = document.french_sale_invoice
     for tax in computed["taxes"]:
         if french_invoice and len(xml_decimal(tax["rate"]).partition(".")[2]) > 2:
             raise BusinessError("Le taux de TVA d’une facture française doit tenir sur deux décimales.")
@@ -290,6 +307,9 @@ def xml_data(document, computed):
         }
         if tax["category"] in reasons:
             item["BT-120"] = document.notes or reasons[tax["category"]]
+        if franchise and tax["category"] == "E":
+            item["BT-121"] = "VATEX-FR-FRANCHISE"
+            item["BT-120"] = franchise
         if tax["category"] == "O":
             item.pop("BT-119")
         data["BG-23"].append(item)
@@ -516,6 +536,8 @@ def generate_document(document, *, reissue_simulation=False):
                 "lines": [dict(line, net_before_global_discount=line["total_excluding_tax"] + line["global_discount_amount"])
                           for line in computed["lines"]],
                 "taxes": computed["taxes"],
+                "franchise_vat": document.franchise_vat_mention
+                if any(tax["category"] == "E" for tax in computed["taxes"]) else "",
                 "is_quote": kind == "pdf",
                 "source_invoice_number": source_number,
                 "branding": branding,

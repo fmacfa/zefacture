@@ -234,6 +234,8 @@ def documents(request, section, document_uid=None, action=None):
             return redirect(result.url)
         elif action == "generer-factur-x":
             files.generate_document(document)
+        elif action == "taux-euro":
+            service.set_draft_eur_rate(document, request.POST.get("eur_exchange_rate"))
         elif action == "envoyer":
             send(
                 document,
@@ -352,7 +354,7 @@ def documents(request, section, document_uid=None, action=None):
             },
         )
     if document:
-        from core.models import PdpOutbox
+        from core.models import PdpOutbox, PdpRemoteEvent
         from core.services.pdp_sync import STATUS_LABELS, OUTBOX_LABELS
 
         pdp_link = PdpInvoice.objects.filter(
@@ -396,6 +398,9 @@ def documents(request, section, document_uid=None, action=None):
                 "section": section,
                 "can_move_stock": invoice_stock.can_transfer(document),
                 "pdp_link": pdp_link,
+                "pdp_rejections": PdpRemoteEvent.objects.filter(
+                    company_uid=document.company_uid, document_uid=document.document_uid, status_code="api:invalid",
+                ).order_by("-remote_id") if pdp_link else (),
                 "pdp_status_label": STATUS_LABELS.get(
                     pdp_link.latest_status, pdp_link.latest_status
                 )

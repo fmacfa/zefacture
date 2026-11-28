@@ -7,7 +7,7 @@ from django.contrib.auth.models import (
     BaseUserManager,
     PermissionsMixin,
 )
-from .common import uid, stamp, unpack
+from .common import money, uid, stamp, unpack
 from .payment_details import PaymentMethod, PaidBy
 
 
@@ -219,6 +219,7 @@ class Document(models.Model):
     issue_date = models.TextField(null=True, blank=True)
     due_date = models.TextField(null=True, blank=True)
     currency_code = models.TextField(default="EUR")
+    eur_exchange_rate = models.DecimalField(max_digits=18, decimal_places=8, null=True, blank=True)
     reference = models.TextField(null=True, blank=True)
     subject = models.TextField(null=True, blank=True)
     buyer_reference = models.TextField(null=True, blank=True)
@@ -291,19 +292,43 @@ class Document(models.Model):
         return unpack(self.buyer_snapshot)
 
     @property
-    def french_b2b_invoice(self):
-        seller, buyer = self.seller, self.buyer
+    def french_sale_invoice(self):
         return (
             self.type in {"invoice", "progress_invoice", "credit_note"}
-            and seller.get("country_code") == buyer.get("country_code") == "FR"
-            and buyer.get("type") == "business"
+            and self.direction == "outgoing"
+            and self.seller.get("country_code") == "FR"
         )
 
     @property
+    def accounting_vat_eur(self):
+        if not self.french_sale_invoice or self.currency_code == "EUR":
+            return None
+        if not self.total_vat:
+            return money(0)
+        if self.eur_exchange_rate:
+            return money(self.total_vat * self.eur_exchange_rate)
+        return None
+
+    @property
+    def franchise_vat_mention(self):
+        if self.seller.get("country_code") != "FR" or self.seller.get("vat_regime") != "Franchise en base":
+            return ""
+        notes = self.notes or ""
+        if "223-3" in notes or ("293 B" in notes and self.issue_date < "2028-01-01"):
+            return notes
+        article = "L. 223-3 du CIBS" if self.issue_date >= "2026-09-01" else "293 B du CGI"
+        return "TVA non applicable, article " + article
+
+    @property
     def payment_notes(self):
-        if not self.french_b2b_invoice:
+        if not self.french_sale_invoice:
             return []
         seller = self.seller
+        if self.buyer.get("type") == "individual":
+            return [
+                ("PMT", "L’indemnité forfaitaire de recouvrement entre professionnels ne s’applique pas au consommateur."),
+                ("PMD", "Les pénalités de retard entre professionnels ne s’appliquent pas au consommateur."),
+            ] + ([("AAB", seller["early_payment_terms"])] if seller.get("early_payment_terms") else [])
         return [(code, seller[key]) for code, key in (
             ("PMT", "collection_fee_terms"),
             ("PMD", "late_payment_terms"),
@@ -1132,6 +1157,15 @@ class PdpRemoteEvent(models.Model):
     payload = models.JSONField()
     occurred_at = models.DateTimeField()
     created_at = models.DateTimeField(auto_now_add=True)
+
+    @property
+    def rejection_reason(self):
+        details = self.payload.get("data")
+        if self.status_code == "api:invalid" and isinstance(details, dict):
+            reason = details.get("reason")
+            if isinstance(reason, str):
+                return reason.partition(" at /*")[0][:1000]
+        return ""
 
     class Meta:
         db_table = "django_pdp_remote_events"

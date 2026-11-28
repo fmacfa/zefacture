@@ -41,7 +41,7 @@ docker compose up -d --force-recreate web worker
 
 Pour une instance restaurée, utiliser la fonction Compose et le fichier de configuration indiqués dans le [guide d’auto-hébergement](GUIDE_AUTOHEBERGEMENT.md#43-passer-la-copie-validée-sur-le-domaine). Ne pas remplacer les clés ou volumes restaurés.
 
-Pour une facture entre professionnels en France, saisir dans **Mon entreprise → Coordonnées** l’adresse électronique de facturation de l’émetteur et son schéma tels que les indique l’annuaire de la plateforme. Dans **Mon entreprise → Paiement**, renseigner l’indemnité de recouvrement, les pénalités de retard et les conditions d’escompte prévues par l’entreprise. ZeFacture reprend ces trois mentions dans le PDF et les encode dans le XML avec les codes PMT, PMD et AAB. En sandbox, utiliser les coordonnées et les conditions de l’entreprise fictive.
+Pour une facture émise par une entreprise française, saisir dans **Mon entreprise → Coordonnées** l’adresse électronique de facturation de l’émetteur et son schéma tels que les indique l’annuaire de la plateforme. Dans **Mon entreprise → Paiement**, renseigner l’indemnité de recouvrement, les pénalités de retard et les conditions d’escompte prévues par l’entreprise. Sur les ventes entre professionnels, ZeFacture reprend ces trois mentions dans le PDF et le XML (PMT, PMD et AAB), y compris à l’étranger. Pour un particulier, les mentions précisent que les frais de recouvrement et pénalités entre professionnels ne lui sont pas applicables. Le XML indique la règle B2C dans une note BAR. En sandbox, utiliser les coordonnées et les conditions de l’entreprise fictive.
 
 ## 3. Connecter depuis l’interface
 
@@ -62,11 +62,12 @@ Le compte distant doit correspondre au SIREN local lorsqu’il utilise le schém
 ## 4. Émettre une facture ou un avoir
 
 1. Créer et vérifier le brouillon : client, coordonnées, dates, devise, lignes, TVA et références.
-2. Générer ou télécharger Factur-X et corriger toute erreur de validation locale.
-3. Utiliser l’émission **SUPERPDP** dans la fiche du document. La règle B2B/B2C/B2B internationale suit le destinataire, avec le choix disponible dans le parcours existant.
-4. ZeFacture fige le document et son original, puis prépare une transmission durable. Le statut métier local d’émission ne prouve pas la livraison distante.
-5. Le worker dépose les octets de cet original avec l’identifiant ZeFacture comme `external_id`. Suivre le résultat dans **Suivi SUPERPDP** ou dans les **Transmissions récentes** de la connexion.
-6. Après acceptation du dépôt, la synchronisation récupère la référence distante, son original et ses événements.
+2. Renseigner l’adresse électronique de facturation du destinataire et son schéma sur la fiche du client. Pour une facture en devises avec TVA, saisir la valeur en euros d’une unité de la devise à la date de la facture. Le document conserve les montants en devise et indique aussi la TVA en euros. Une TVA nulle se convertit automatiquement.
+3. Générer ou télécharger Factur-X et corriger toute erreur de validation locale.
+4. Utiliser l’émission **SUPERPDP** dans la fiche du document. La règle B2B/B2C/B2B internationale suit le destinataire, avec le choix disponible dans le parcours existant.
+5. ZeFacture fige le document et son original, puis prépare une transmission durable. Le statut métier local d’émission ne prouve pas la livraison distante.
+6. Le worker dépose les octets de cet original avec l’identifiant ZeFacture comme `external_id`. Suivre le résultat dans **Suivi SUPERPDP** ou dans les **Transmissions récentes** de la connexion.
+7. Après acceptation du dépôt, la synchronisation récupère la référence distante, son original et ses événements.
 
 Le dépôt utilise `POST /v1.beta/invoices`, un corps `application/pdf` et les paramètres `external_id` et `processing_rule`. Aucun `disable_pre_check` n’est ajouté. Une réponse positive signifie que SUPERPDP a accepté la requête dans son traitement asynchrone ; un rejet ultérieur reste possible et doit être lu dans les événements.
 
@@ -85,6 +86,8 @@ Dans **Connexion SUPERPDP → Factures et statuts** :
 - **Reparcourir tout l’historique** remet les curseurs au début, en conservant les documents et en dédoublonnant ceux déjà reçus.
 
 La synchronisation traite les factures entrantes **et** sortantes. Les achats apparaissent dans **Factures fournisseurs**, y compris les avoirs reçus ; les ventes dans **Factures** ou **Avoirs**. Les correspondants sont retrouvés par identifiants ou créés dans l’entreprise sélectionnée, sans écraser les coordonnées des fiches déjà présentes.
+
+Si SUPERPDP rejette un dépôt local avant de produire les données EN16931, ZeFacture rapproche la référence et les octets de l’original avec l’envoi enregistré. La fiche affiche le motif reçu et la synchronisation poursuit les factures suivantes.
 
 Chaque facture conserve ses données structurées originales. Les totaux proviennent du fournisseur ; ils ne sont pas recalculés depuis les prix unitaires. Les ventilations TVA et les ajustements de remises/charges au niveau du document alimentent la projection locale des lignes. Les valeurs structurées complètes et le fichier original restent conservés, même lorsque le prix unitaire projeté est limité aux huit décimales du stockage local.
 

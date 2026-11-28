@@ -175,7 +175,7 @@ def queue_invoice(document, file=None, processing_rule=""):
     from .documents import prepare_facturx_draft
     if prepare_facturx_draft(document, company):
         file = None
-    if document.french_b2b_invoice and (
+    if document.french_sale_invoice and (
         not document.seller.get("electronic_address") or not document.seller.get("electronic_address_scheme")
         or len(document.payment_notes) != 3
     ):
@@ -183,6 +183,10 @@ def queue_invoice(document, file=None, processing_rule=""):
             "Complétez l’adresse électronique de facturation dans Mon entreprise → Coordonnées "
             "et les trois mentions de règlement dans Mon entreprise → Paiement avant le dépôt."
         )
+    if document.french_sale_invoice and (
+        not document.buyer.get("electronic_address") or not document.buyer.get("electronic_address_scheme")
+    ):
+        raise BusinessError("Renseignez l’adresse électronique de facturation et son schéma sur la fiche du client avant le dépôt.")
     if state.remote_environment != "sandbox":
         from .documents import finalize_number
 
@@ -889,8 +893,11 @@ def ingest_invoice(company, session, state, overview):
         or payload.get("direction") != overview["direction"]
     ):
         raise BusinessError("Identité de la facture SUPERPDP incohérente.", 409)
-    values, lines = _projection(payload)
     direction = "incoming" if payload["direction"] == "in" else "outgoing"
+    # A rejected local upload can have no EN16931 projection. It can only be
+    # reconciled with the exact original and the account-bound outbox entry.
+    projected = payload.get("en_invoice") is not None
+    values, lines = _projection(payload) if projected else ({}, [])
     raw, mime, extension = _binary(session, remote_id)
     sha = hashlib.sha256(raw).hexdigest()
     readable = None
@@ -929,6 +936,14 @@ def ingest_invoice(company, session, state, overview):
                 direction=direction,
                 document_uid=operation.document_uid,
             ).first()
+        if not projected:
+            if not operation or not document or operation.document_uid != document.document_uid:
+                raise BusinessError("Données structurées EN16931 absentes pour une facture sans dépôt local identifiable.", 502)
+            if (operation.remote_id and operation.remote_id != remote_id) or document.pdp_invoice_id not in (None, "", remote_id):
+                raise BusinessError("La référence du dépôt local diffère de la facture SUPERPDP.", 409)
+            original = document.files.filter(kind="facturx", file_uid=operation.file_uid).first()
+            if not original or hashlib.sha256(files.read_verified(original)).hexdigest() != sha:
+                raise BusinessError("L’original du dépôt local diffère de l’original SUPERPDP.", 409)
         # A manual import is linked only with the exact same original AND invoice
         # metadata. A supplier number alone never links two documents.
         if not document:
@@ -961,10 +976,9 @@ def ingest_invoice(company, session, state, overview):
         if document:
             if (
                 document.status == "draft"
-                or document.currency_code != values["currency_code"]
-                or document.total_excluding_tax != values["total_excluding_tax"]
-                or document.total_vat != values["total_vat"]
-                or document.total_including_tax != values["total_including_tax"]
+                or (projected and any(getattr(document, key) != values[key] for key in (
+                    "currency_code", "total_excluding_tax", "total_vat", "total_including_tax",
+                )))
             ):
                 raise BusinessError(
                     "La facture locale et celle de SUPERPDP diffèrent ; rapprochement manuel requis.",
@@ -1052,7 +1066,7 @@ def ingest_invoice(company, session, state, overview):
             remote_environment=state.remote_environment,
             document_uid=document.document_uid,
             direction=payload["direction"],
-            invoice_number=str(payload["en_invoice"]["number"]),
+            invoice_number=str(payload["en_invoice"]["number"] if projected else document.number),
             imported=imported,
             original_file_uid=original.file_uid,
             readable_file_uid=readable_file.file_uid if readable_file else "",
