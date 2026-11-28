@@ -1,6 +1,6 @@
 # ZeFacture — émission et réception avec SUPERPDP
 
-Édition Django, 6 novembre 2026. Contrat vérifié : **SUPERPDP API 1.39.0.beta**, publié le 3 novembre 2026 et téléchargé depuis [l’OpenAPI officielle](https://api.superpdp.tech/openapi/superpdp.json). La [documentation du fournisseur](https://www.superpdp.tech/openapi/) reste la référence pour l’accès aux comptes et les évolutions de l’API.
+Édition Django du 28 novembre 2026. Le dépôt de factures et l’e-reporting utilisent le contrat **SUPERPDP API 1.42.0.beta**, publié le 27 novembre 2026. Les schémas et les routes sont décrits dans [l’OpenAPI officielle](https://api.superpdp.tech/openapi/superpdp.json). La [documentation du fournisseur](https://www.superpdp.tech/openapi/) reste la référence pour l’accès aux comptes et les évolutions de l’API.
 
 Les tests de ZeFacture utilisent un fournisseur HTTP local et des données fictives. Ils ne constituent pas une émission réelle, une réception réelle entre plateformes ou une validation des autorisations d’une entreprise par SUPERPDP. Effectuer la recette du §10 avant l’ouverture de l’instance.
 
@@ -69,7 +69,9 @@ Le compte distant doit correspondre au SIREN local lorsqu’il utilise le schém
 6. Le worker dépose les octets de cet original avec l’identifiant ZeFacture comme `external_id`. Suivre le résultat dans **Suivi SUPERPDP** ou dans les **Transmissions récentes** de la connexion.
 7. Après acceptation du dépôt, la synchronisation récupère la référence distante, son original et ses événements.
 
-Le dépôt utilise `POST /v1.beta/invoices`, un corps `application/pdf` et les paramètres `external_id` et `processing_rule`. Aucun `disable_pre_check` n’est ajouté. Une réponse positive signifie que SUPERPDP a accepté la requête dans son traitement asynchrone ; un rejet ultérieur reste possible et doit être lu dans les événements.
+Pour une vente internationale à un professionnel dont la fiche comporte uniquement un courriel ou aucune adresse de réseau, **Déclarer la vente en e-reporting** transmet les données de la transaction à SUPERPDP. Ce parcours s’applique aussi aux prestations entièrement hors champ de la TVA. La facture Factur-X reste disponible pour le client. Le suivi affiche la référence d’enregistrement. En cas de résultat incertain, la reprise vérifie les déclarations déjà présentes chez le fournisseur. Une adresse de réseau du destinataire permet le dépôt international du fichier pour les autres catégories de TVA. Le régime de TVA du compte SUPERPDP détermine le calendrier de déclaration.
+
+Le dépôt de fichier utilise `POST /v1.beta/invoices`, un corps `application/pdf` et les paramètres `external_id` et `processing_rule`. Aucun `disable_pre_check` n’est ajouté. Une réponse positive signifie que SUPERPDP a accepté la requête dans son traitement asynchrone ; un rejet ultérieur reste possible et doit être lu dans les événements.
 
 Un document déjà émis n’est pas régénéré pour changer son contenu ou son identité visuelle. Une correction suit le parcours d’avoir et de nouvelle émission approprié. Une nouvelle tentative d’envoi ne réinitialise pas un paiement local effectué pendant l’attente.
 

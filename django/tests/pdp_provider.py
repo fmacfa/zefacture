@@ -144,6 +144,7 @@ class Provider:
         self.invoices = {}
         self.originals = {}
         self.events = {}
+        self.reports = []
         self.requests = []
         self.page_size = 2
         self.failures = {}
@@ -208,6 +209,16 @@ class Provider:
                             "number_scheme": "fr_siren",
                         },
                     )
+                if parsed.path == "/v1.beta/b2bint_invoices":
+                    if self.command == "GET":
+                        return self.reply(200, {"data": provider.reports, "has_more": False})
+                    report = json.loads(raw)["data"][0]
+                    report["id"] = len(provider.reports) + 1
+                    provider.reports.append(report)
+                    if provider.disconnect_after_accept:
+                        self.close_connection = True
+                        return
+                    return self.reply(200, {"data": [report]})
                 if parsed.path == "/v1.beta/invoices" and self.command == "POST":
                     if (
                         self.headers.get_content_type() != "application/pdf"

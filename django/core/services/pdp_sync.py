@@ -32,7 +32,7 @@ from core.models import (
     PdpRemoteEvent,
     PdpSyncState,
 )
-from . import files, pdp
+from . import files, pdp, pdp_reporting
 from .documents import event
 
 
@@ -175,6 +175,7 @@ def queue_invoice(document, file=None, processing_rule=""):
     from .documents import prepare_facturx_draft
     if prepare_facturx_draft(document, company):
         file = None
+    report = pdp_reporting.reporting_only(document)
     if document.french_sale_invoice and (
         not document.seller.get("electronic_address") or not document.seller.get("electronic_address_scheme")
         or len(document.payment_notes) != 3
@@ -183,7 +184,7 @@ def queue_invoice(document, file=None, processing_rule=""):
             "Complétez l’adresse électronique de facturation dans Mon entreprise → Coordonnées "
             "et les trois mentions de règlement dans Mon entreprise → Paiement avant le dépôt."
         )
-    if document.french_sale_invoice and (
+    if document.french_sale_invoice and not report and (
         not document.buyer.get("electronic_address") or not document.buyer.get("electronic_address_scheme")
     ):
         raise BusinessError("Renseignez l’adresse électronique de facturation et son schéma sur la fiche du client avant le dépôt.")
@@ -206,15 +207,20 @@ def queue_invoice(document, file=None, processing_rule=""):
     )
     if rule not in {"B2B", "B2C", "B2BInt"}:
         raise BusinessError("Règle de traitement inconnue.")
+    if report and rule != "B2BInt":
+        raise BusinessError("La déclaration d’une vente à un professionnel étranger utilise la règle B2BInt.")
+    payload = {"processing_rule": rule, "external_id": document.document_uid}
+    if report:
+        payload["report"] = pdp_reporting.report_data(document)
     operation = PdpOutbox.objects.create(
         company_uid=company.company_uid,
         document_uid=document.document_uid,
         request_key="invoice:" + document.document_uid,
-        operation="invoice",
+        operation=pdp_reporting.OPERATION if report else "invoice",
         remote_company_id=state.remote_company_id,
         remote_environment=state.remote_environment,
         file_uid=file.file_uid,
-        payload={"processing_rule": rule, "external_id": document.document_uid},
+        payload=payload,
     )
     # Issuing freezes the existing original, as with the email outbox. The remote
     # delivery state lives in PdpOutbox, and is never inferred from local 'sent'.
@@ -228,7 +234,7 @@ def queue_invoice(document, file=None, processing_rule=""):
     event(
         document,
         "pdp_queued",
-        "Dépôt SUPERPDP préparé",
+        "E-reporting de la vente internationale préparé" if report else "Dépôt SUPERPDP préparé",
         {"operation_uid": operation.operation_uid},
     )
     return operation
@@ -335,6 +341,21 @@ def retry_failed(company, operation_uid):
                 "Seules les requêtes explicitement refusées peuvent être reprises ici.",
                 409,
             )
+        if operation.operation == "invoice" and not operation.remote_id:
+            document = Document.objects.get(company_uid=company.company_uid, document_uid=operation.document_uid)
+            if not document.pdp_invoice_id and pdp_reporting.reporting_only(document):
+                files.read_verified(document.files.get(file_uid=operation.file_uid, kind="facturx"))
+                session = pdp.session_for(company)
+                state = _binding(company, session, verify=True)
+                if (state.remote_company_id, state.remote_environment) != (operation.remote_company_id, operation.remote_environment):
+                    raise BusinessError("Le compte SUPERPDP a changé depuis la préparation.", 409)
+                operation.operation = pdp_reporting.OPERATION
+                operation.payload = {**operation.payload, "report": pdp_reporting.report_data(document)}
+                receipt = pdp_reporting.reconcile(session, _token(session), operation.payload["report"])
+                if receipt:
+                    operation.status, operation.remote_id, operation.last_error = "sent", receipt, ""
+                    operation.save()
+                    return
         operation.status, operation.last_error = "queued", ""
         operation.save()
 
@@ -392,6 +413,14 @@ def retry_uncertain(company, operation_uid, confirmed=False):
                 "Un identifiant distant existe déjà ; ne pas réémettre cette requête.",
                 409,
             )
+        if operation.operation == pdp_reporting.OPERATION:
+            session = pdp.session_for(company)
+            _binding(company, session, verify=True)
+            receipt = pdp_reporting.reconcile(session, _token(session), operation.payload["report"])
+            if receipt:
+                operation.status, operation.remote_id, operation.last_error = "sent", receipt, ""
+                operation.save()
+                return
         operation.status, operation.last_error = "queued", ""
         operation.save()
 
@@ -446,22 +475,28 @@ def flush_outbox(limit=5):
             document = Document.objects.get(
                 company_uid=company.company_uid, document_uid=operation.document_uid
             )
-            if operation.operation == "invoice":
+            if operation.operation in {"invoice", pdp_reporting.OPERATION}:
                 file = DocumentFile.objects.get(
                     document_uid=document.document_uid, file_uid=operation.file_uid
                 )
                 raw = files.read_verified(file)
                 if document.status == "draft" or document.direction != "outgoing":
                     raise BusinessError("Le document préparé n'est plus émis.", 409)
-                path = "/v1.beta/invoices?" + urlencode(operation.payload)
+                if operation.operation == pdp_reporting.OPERATION:
+                    path = pdp_reporting.ENDPOINT
+                    body = json.dumps({"data": [operation.payload["report"]]}).encode()
+                    content_type = "application/json"
+                else:
+                    path = "/v1.beta/invoices?" + urlencode(operation.payload)
+                    body, content_type = raw, "application/pdf"
                 sent = True
                 data = pdp.request(
                     session,
                     "POST",
                     path,
                     token,
-                    body=raw,
-                    headers={"Content-Type": "application/pdf"},
+                    body=body,
+                    headers={"Content-Type": content_type},
                 )
             else:
                 sent = True
@@ -475,7 +510,13 @@ def flush_outbox(limit=5):
                 )
             if not isinstance(data, dict):
                 raise BusinessError("Réponse de dépôt SUPERPDP invalide.", 502)
-            remote_id = pdp.identifier(data.get("id"))
+            if operation.operation == pdp_reporting.OPERATION:
+                returned = data.get("data")
+                if not isinstance(returned, list) or len(returned) != 1:
+                    raise BusinessError("Réponse d’e-reporting SUPERPDP incomplète.", 502)
+                remote_id = pdp_reporting.receipt_id(returned[0], operation.payload["report"])
+            else:
+                remote_id = pdp.identifier(data.get("id"))
             if operation.operation == "invoice":
                 if (
                     pdp.identifier(data.get("company_id"))
@@ -487,13 +528,16 @@ def flush_outbox(limit=5):
                     raise BusinessError(
                         "Identité ou direction de la facture déposée incohérente.", 409
                     )
-            elif (
+            elif operation.operation == "event" and (
                 pdp.identifier(data.get("invoice_id"))
                 != str(operation.payload["invoice_id"])
                 or data.get("status_code") != operation.payload["status_code"]
             ):
                 raise BusinessError("Événement retourné par SUPERPDP incohérent.", 409)
             with transaction.atomic():
+                if operation.operation == pdp_reporting.OPERATION:
+                    event(document, "pdp_ereporting", "Vente internationale enregistrée en e-reporting par SUPERPDP",
+                          {"b2bint_invoice_id": remote_id})
                 if operation.operation == "invoice":
                     document = Document.objects.select_for_update().get(pk=document.pk)
                     if document.pdp_invoice_id and document.pdp_invoice_id != remote_id:
