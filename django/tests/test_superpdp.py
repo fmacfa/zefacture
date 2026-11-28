@@ -487,6 +487,74 @@ class SuperpdpTests(ApplicationCase):
         document.refresh_from_db()
         self.assertEqual(document.buyer["electronic_address"], "facturation@example.test")
 
+    def international_draft(self, country="US", category="O"):
+        self.customer.country_code = country
+        self.customer.electronic_address = ""
+        self.customer.electronic_address_scheme = ""
+        self.customer.save()
+        return self.document(currency_code="USD", operation_category="S1", lines=[
+            {"description": "Conseil", "unit_price": "250", "vat_rate": 0, "vat_category_code": category},
+        ])
+
+    def test_off_network_b2bint_reports_the_sale_and_keeps_the_invoice_original(self):
+        self.provider.environment = "sandbox"
+        doc = self.international_draft()
+        operation = pdp_sync.queue_invoice(doc)
+        original = DocumentFile.objects.get(file_uid=operation.file_uid)
+        self.assertEqual(operation.operation, "b2bint")
+        self.assertEqual(pdp_sync.queue_invoice(doc).pk, operation.pk)
+        self.assertEqual(pdp_sync.flush_outbox(), 1)
+        operation.refresh_from_db()
+        doc.refresh_from_db()
+        self.assertEqual((operation.remote_id, operation.status), ("1", "sent"))
+        self.assertFalse(doc.pdp_invoice_id)
+        self.assertEqual(generate_document(doc).file_uid, original.file_uid)
+        report, = self.provider.reports
+        self.assertEqual(report["seller"]["tax_registration_id"], self.company.vat_number)
+        self.assertEqual(report["buyer"]["company_id_scheme_id"], "0227")
+        self.assertEqual(report["total"]["currency_code"], "EUR")
+        self.assertEqual(Decimal(report["total"]["tax_exclusive_amount"]), 250)
+        self.assertEqual(report["tax_subtotals"][0]["tax_category"]["code"], "O")
+        self.assertEqual(Decimal(report["tax_subtotals"][0]["tax_category"]["percent"]), 0)
+        self.assertFalse(self.provider.invoices)
+        self.assertContains(self.client.get(doc.url), "référence 1")
+
+    def test_uncertain_international_reporting_recovers_its_receipt_without_reposting(self):
+        doc = self.international_draft()
+        operation = pdp_sync.queue_invoice(doc)
+        self.provider.disconnect_after_accept = True
+        self.assertEqual(pdp_sync.flush_outbox(), 0)
+        operation.refresh_from_db()
+        self.assertEqual(operation.status, "uncertain")
+        self.assertEqual(len(self.provider.reports), 1)
+        self.assertTrue(self.sync())
+        pdp_sync.retry_uncertain(self.company, operation.operation_uid, confirmed=True)
+        operation.refresh_from_db()
+        self.assertEqual((operation.status, operation.remote_id), ("sent", "1"))
+        self.assertEqual(pdp_sync.flush_outbox(), 0)
+        self.assertEqual(len(self.provider.reports), 1)
+
+    def test_international_network_recipient_keeps_file_delivery(self):
+        self.customer.country_code = "BE"
+        self.customer.electronic_address = "0123456789"
+        self.customer.electronic_address_scheme = "0208"
+        self.customer.save()
+        doc = self.document(operation_category="B1")
+        op = pdp_sync.queue_invoice(doc)
+        self.assertEqual((op.operation, op.payload["processing_rule"]), ("invoice", "B2BInt"))
+
+    def test_failed_file_deposit_reuses_an_existing_international_report(self):
+        doc = self.international_draft()
+        op = pdp_sync.queue_invoice(doc)
+        self.provider.reports.append({**op.payload["report"], "id": 42})
+        op.operation, op.status, op.payload = "invoice", "failed", {"processing_rule": "B2BInt"}
+        op.save()
+        pdp_sync.retry_failed(self.company, op.operation_uid)
+        op.refresh_from_db()
+        self.assertEqual((op.operation, op.status, op.remote_id), ("b2bint", "sent", "42"))
+        self.assertEqual(pdp_sync.flush_outbox(), 0)
+        self.assertEqual(len(self.provider.reports), 1)
+
     def test_failed_or_interrupted_post_is_not_automatically_retried(self):
         document = self.document()
         pdp_sync.queue_invoice(document, self.original(document))

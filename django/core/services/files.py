@@ -421,7 +421,7 @@ def generate_document(document, *, reissue_simulation=False):
         from core.models import PdpOutbox
 
         queued_file = PdpOutbox.objects.filter(
-            company_uid=document.company_uid, document_uid=document.document_uid, operation="invoice",
+            company_uid=document.company_uid, document_uid=document.document_uid, operation__in=("invoice", "b2bint"),
         ).values_list("file_uid", flat=True).first()
         if queued_file:
             original = document.files.filter(file_uid=queued_file, kind="facturx").first()

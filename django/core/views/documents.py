@@ -355,6 +355,7 @@ def documents(request, section, document_uid=None, action=None):
         )
     if document:
         from core.models import PdpOutbox, PdpRemoteEvent
+        from core.services.pdp_reporting import reporting_only
         from core.services.pdp_sync import STATUS_LABELS, OUTBOX_LABELS
 
         pdp_link = PdpInvoice.objects.filter(
@@ -398,6 +399,7 @@ def documents(request, section, document_uid=None, action=None):
                 "section": section,
                 "can_move_stock": invoice_stock.can_transfer(document),
                 "pdp_link": pdp_link,
+                "international_reporting": reporting_only(document),
                 "pdp_rejections": PdpRemoteEvent.objects.filter(
                     company_uid=document.company_uid, document_uid=document.document_uid, status_code="api:invalid",
                 ).order_by("-remote_id") if pdp_link else (),
